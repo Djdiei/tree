@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Новорічна ялинка</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Marck+Script&display=swap">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#0b1430;color:#f6ead0;font:14px Georgia,"Times New Roman",serif}
+body{display:flex;flex-direction:column;height:100dvh}
+#stage{flex:1;min-height:0;position:relative;touch-action:none;cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}
+#stage canvas{position:absolute;inset:0;width:100%;height:100%}
+#stage p{position:absolute;inset:0;display:grid;place-items:center;padding:24px;text-align:center}
+body{position:relative}
+#hint{position:absolute;left:50%;bottom:calc(var(--tg-safe-area-inset-bottom,env(safe-area-inset-bottom,0px)) + 12px);transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;pointer-events:none;color:#ffe3a3;transition:opacity .6s}
+#hint svg{width:80px;height:80px;fill:none;stroke:currentColor;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 0 5px #ff8a2a);animation:nudge 1.4s ease-in-out infinite}
+#hint span{font:clamp(40px,12vw,54px)/1.1 "Marck Script",cursive;text-shadow:0 0 8px #ffb347,0 0 24px #ff8a2a,0 3px 6px #000}
+#hint.hide{opacity:0}
+@keyframes nudge{50%{transform:translateY(-10px)}}
+@media (prefers-reduced-motion:reduce){#hint svg{animation:none}}
+</style>
+</head>
+<body>
+<main id="stage"></main>
+<div id="hint" class="hide"><svg viewBox="0 0 80 80" aria-hidden="true"><path d="M70 74C44 74 20 62 24 46c4-15 28-13 27 1s-22 14-23-3C27 30 33 17 40 7M28 12l12-5v13"/></svg><span>натисни</span></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+// >>> Put your final game URL here when it is ready <<<
+const DEFAULT_TEXT = "https://djdiei.github.io/ai_game/";
+
+// inside Telegram: full screen on phones, and dragging the tree must not close the app
+const tg = window.Telegram && Telegram.WebApp;
+if (tg && tg.platform !== "unknown") {
+  tg.ready();
+  tg.expand();
+  try { tg.setHeaderColor("#040818"); tg.setBackgroundColor("#040818"); } catch (e) {}
+  try { tg.disableVerticalSwipes(); } catch (e) {}
+  try { if (tg.platform === "ios" || tg.platform === "android") tg.requestFullscreen(); } catch (e) {}
+}
+
+const $ = id => document.getElementById(id);
+if (!window.THREE) {
+  $("stage").innerHTML = "<p>Three.js did not load. Connect to the internet and reload.</p>";
+  throw new Error("THREE missing");
+}
+
+/* ---------- QR encoder: byte mode (UTF-8), versions 1-20, error correction M / H ---------- */
+const ECC = [[0,10,16,26,18,24,16,18,22,22,26,30,22,22,24,24,28,28,26,26,26],
+             [0,17,28,22,16,22,28,26,26,24,28,24,28,22,24,24,30,28,28,26,28]];
+const BLK = [[0,1,1,1,2,2,4,4,4,5,5,5,8,9,9,10,10,11,13,14,16],
+             [0,1,1,2,4,4,4,5,6,8,8,11,11,16,16,18,16,19,21,25,25]];
+const MASKS = [(x,y)=>(x+y)%2, (x,y)=>y%2, (x,y)=>x%3, (x,y)=>(x+y)%3,
+  (x,y)=>((x/3|0)+(y/2|0))%2, (x,y)=>x*y%2+x*y%3, (x,y)=>(x*y%2+x*y%3)%2, (x,y)=>((x+y)%2+x*y%3)%2];
+
+function gfMul(x, y) {
+  let z = 0;
+  for (let i = 7; i >= 0; i--) {
+    z = (z << 1) ^ ((z >>> 7) * 0x11D);
+    z ^= ((y >>> i) & 1) * x;
+  }
+  return z;
+}
+
+function penalty(g) {
+  const n = g.length;
+  let p = 0, dark = 0;
+  for (let a = 0; a < 2; a++) for (let i = 0; i < n; i++) {
+    let s = "";
+    for (let j = 0; j < n; j++) s += a ? g[j][i] : g[i][j];
+    (s.match(/0{5,}|1{5,}/g) || []).forEach(r => p += r.length - 2);
+    p += 40 * (("0000" + s + "0000").match(/(?=10111010000|00001011101)/g) || []).length;
+  }
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    const c = g[y][x];
+    dark += c;
+    if (x && y && c === g[y][x-1] && c === g[y-1][x] && c === g[y-1][x-1]) p += 3;
+  }
+  return p + 10 * Math.floor(Math.abs(dark * 20 - n * n * 10) / (n * n));
+}
+
+function makeQR(text, level) {
+  const bytes = Array.from(new TextEncoder().encode(text));
+  const rawWords = v => {
+    let r = (16 * v + 128) * v + 64;
+    if (v > 1) {
+      const a = (v / 7 | 0) + 2;
+      r -= (25 * a - 10) * a - 55;
+      if (v > 6) r -= 36;
+    }
+    return r >> 3;
+  };
+  let v = 1, cap;
+  for (;; v++) {
+    if (v > 20) throw new Error("That text is too long. Use a shorter link or message.");
+    cap = (rawWords(v) - ECC[level][v] * BLK[level][v]) * 8;
+    if (4 + (v < 10 ? 8 : 16) + bytes.length * 8 <= cap) break;
+  }
+
+  // Mode, length, payload, terminator, padding
+  const bits = [], put = (val, len) => { while (len--) bits.push((val >>> len) & 1); };
+  put(4, 4);
+  put(bytes.length, v < 10 ? 8 : 16);
+  bytes.forEach(b => put(b, 8));
+  put(0, Math.min(4, cap - bits.length));
+  put(0, (8 - bits.length % 8) % 8);
+  for (let pad = 0xEC; bits.length < cap; pad ^= 0xEC ^ 0x11) put(pad, 8);
+  const data = [];
+  for (let i = 0; i < bits.length; i += 8) data.push(parseInt(bits.slice(i, i + 8).join(""), 2));
+
+  // Reed-Solomon blocks and interleaving
+  const ec = ECC[level][v], nb = BLK[level][v], total = rawWords(v);
+  const numShort = nb - total % nb, len = total / nb | 0;
+  const gen = new Array(ec).fill(0);
+  gen[ec - 1] = 1;
+  for (let i = 0, root = 1; i < ec; i++, root = gfMul(root, 2))
+    for (let j = 0; j < ec; j++) {
+      gen[j] = gfMul(gen[j], root);
+      if (j + 1 < ec) gen[j] ^= gen[j + 1];
+    }
+  const blocks = [];
+  for (let i = 0, k = 0; i < nb; i++) {
+    const d = data.slice(k, k += len - ec + (i < numShort ? 0 : 1));
+    const rem = new Array(ec).fill(0);
+    d.forEach(b => {
+      const f = b ^ rem.shift();
+      rem.push(0);
+      gen.forEach((c, j) => rem[j] ^= gfMul(c, f));
+    });
+    if (i < numShort) d.push(null);
+    blocks.push(d.concat(rem));
+  }
+  const words = [];
+  for (let i = 0; i <= len; i++) blocks.forEach(b => { if (b[i] !== null) words.push(b[i]); });
+
+  // Function patterns
+  const n = 17 + 4 * v;
+  const g = Array.from({ length: n }, () => new Array(n).fill(0));
+  const fixed = Array.from({ length: n }, () => new Array(n).fill(false));
+  const set = (x, y, dark) => { g[y][x] = dark ? 1 : 0; fixed[y][x] = true; };
+  for (let i = 0; i < n; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+  [[3, 3], [n - 4, 3], [3, n - 4]].forEach(([cx, cy]) => {
+    for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+      const d = Math.max(Math.abs(dx), Math.abs(dy)), x = cx + dx, y = cy + dy;
+      if (x >= 0 && x < n && y >= 0 && y < n) set(x, y, d !== 2 && d !== 4);
+    }
+  });
+  if (v > 1) {
+    const num = (v / 7 | 0) + 2, step = Math.floor((v * 8 + num * 3 + 5) / (num * 4 - 4)) * 2, pos = [6];
+    for (let p = n - 7; pos.length < num; p -= step) pos.splice(1, 0, p);
+    pos.forEach((cy, i) => pos.forEach((cx, j) => {
+      if ((!i && !j) || (!i && j === num - 1) || (i === num - 1 && !j)) return;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++)
+        set(cx + dx, cy + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+    }));
+  }
+  const format = mask => {
+    const d = [0, 2][level] << 3 | mask;
+    let r = d;
+    for (let i = 0; i < 10; i++) r = (r << 1) ^ ((r >>> 9) * 0x537);
+    const b = ((d << 10) | r) ^ 0x5412, bit = i => (b >>> i) & 1;
+    for (let i = 0; i < 6; i++) set(8, i, bit(i));
+    set(8, 7, bit(6)); set(8, 8, bit(7)); set(7, 8, bit(8));
+    for (let i = 9; i < 15; i++) set(14 - i, 8, bit(i));
+    for (let i = 0; i < 8; i++) set(n - 1 - i, 8, bit(i));
+    for (let i = 8; i < 15; i++) set(8, n - 15 + i, bit(i));
+    set(8, n - 8, 1);
+  };
+  format(0);
+  if (v > 6) {
+    let r = v;
+    for (let i = 0; i < 12; i++) r = (r << 1) ^ ((r >>> 11) * 0x1F25);
+    const b = (v << 12) | r;
+    for (let i = 0; i < 18; i++) {
+      const a = n - 11 + i % 3, c = i / 3 | 0;
+      set(a, c, (b >>> i) & 1);
+      set(c, a, (b >>> i) & 1);
+    }
+  }
+
+  // Zig-zag data placement
+  let k = 0;
+  for (let right = n - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let i = 0; i < n; i++) for (let j = 0; j < 2; j++) {
+      const x = right - j, y = (right + 1) & 2 ? i : n - 1 - i;
+      if (!fixed[y][x] && k < words.length * 8) {
+        g[y][x] = (words[k >>> 3] >>> (7 - (k & 7))) & 1;
+        k++;
+      }
+    }
+  }
+
+  // Choose the mask with the lowest penalty
+  const flip = mk => g.forEach((row, y) => row.forEach((c, x) => {
+    if (!fixed[y][x] && MASKS[mk](x, y) === 0) row[x] = c ^ 1;
+  }));
+  let best = 0, low = Infinity;
+  for (let mk = 0; mk < 8; mk++) {
+    flip(mk); format(mk);
+    const p = penalty(g);
+    if (p < low) { low = p; best = mk; }
+    flip(mk);
+  }
+  flip(best); format(best);
+  return { g, n, v };
+}
+
+/* ---------- Scene ---------- */
+const stage = $("stage");
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+stage.appendChild(renderer.domElement);
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(40, 1, 0.1, 300);
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const rnd = (a, b) => a + Math.random() * (b - a), pick = a => a[Math.random() * a.length | 0];
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const smooth = x => { x = clamp(x); return x * x * x * (x * (6 * x - 15) + 10); };
+const ease = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+
+const texture = (w, h, paint) => {
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  paint(c.getContext("2d"));
+  return new THREE.CanvasTexture(c);
+};
+const fill = (ctx, gr, stops) => {
+  stops.forEach(([at, col]) => gr.addColorStop(at, col));
+  ctx.fillStyle = gr;
+  ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+};
+scene.background = texture(4, 256, c => fill(c, c.createLinearGradient(0, 0, 0, 256),
+  [[0, "#040818"], [0.65, "#101c45"], [1, "#35294b"]]));
+const glow = texture(64, 64, c => fill(c, c.createRadialGradient(32, 32, 0, 32, 32, 32),
+  [[0, "#fff"], [0.3, "rgba(255,255,255,.55)"], [1, "rgba(255,255,255,0)"]]));
+
+const key = new THREE.DirectionalLight(0xffe0ae, 0.85);
+key.position.set(6, 10, 9);
+const fire = new THREE.PointLight(0xffa94d, 0.4, 30);
+fire.position.set(-5, 5, 7);
+scene.add(new THREE.AmbientLight(0x8a96c8, 0.75), key, fire);
+
+/* Foliage: needle sprigs that fold into flat squares to become the QR modules */
+const CY = 5.8, SIDE = 9.6, BASE = 8800, CAP = 8800;
+const GREENS = [0x157536, 0x1c853f, 0x239448, 0x2da251, 0x197d3b], FRESH = new THREE.Color(0x7ccf66);
+// lower boughs are wide and drooping, upper ones angle upward
+const tiers = Array.from({ length: 8 }, (_, k) => ({ y: 2 + k * 1.1, R: 4.35 - k * 0.49, n: 15 - k, L: 1.6 - k * 0.26, droop: 0.42 - k * 0.055 }));
+const branchPoint = (t, a, u, side = 0) => new THREE.Vector3(
+  Math.cos(a) * t.R * u - Math.sin(a) * side,
+  t.y + (1 - u) * t.L - t.droop * Math.sin(u * Math.PI) + 0.25 * u * u * u,
+  Math.sin(a) * t.R * u + Math.cos(a) * side);
+
+// Skeleton: curved boughs plus forked side twigs, as [from, to, radius, depth]
+const segs = [];
+tiers.forEach((t, k) => {
+  for (let b = 0; b < t.n; b++) {
+    const a = (b + k * 0.5) / t.n * Math.PI * 2;
+    for (let i = 0; i < 5; i++) segs.push([branchPoint(t, a, i / 5), branchPoint(t, a, (i + 1) / 5), 0.075 - i * 0.011, i / 5]);
+    for (const u of [0.35, 0.55, 0.75]) for (const s of [-1, 1]) {
+      const len = Math.min(1.1, t.R * 0.32) * (1.2 - u) * rnd(0.9, 1.4);
+      const mid = branchPoint(t, a, u + len * 0.4 / t.R, s * len * 0.55), end = branchPoint(t, a, u + len * 0.7 / t.R, s * len);
+      end.y -= len * 0.25;
+      segs.push([branchPoint(t, a, u), mid, 0.03, u], [mid, end, 0.02, u + 0.15]);
+    }
+  }
+});
+// inner boughs between the tiers, so the night sky doesn't show through
+tiers.slice(0, 7).forEach((t, k) => {
+  for (let b = 0; b < t.n; b++) {
+    const end = branchPoint(t, (b + k * 0.5 + 0.5) / t.n * Math.PI * 2, 0.75);
+    end.y += 0.55;
+    segs.push([new THREE.Vector3(0, t.y + 0.75 + t.L * 0.5, 0), end, 0.03, 0.5]);
+  }
+});
+for (let i = 0; i < 4; i++) segs.push([new THREE.Vector3(0, 9.5, 0), new THREE.Vector3(0, 10.4, 0), 0.04, 0.8]);
+
+let total = 0, j = 0;
+const ends = segs.map(s => total += s[0].distanceTo(s[1])), X = new THREE.Vector3(1, 0, 0);
+const parts = Array.from({ length: CAP }, (_, i) => {
+  while (ends[j] < (i + 0.5) / CAP * total) j++;
+  const [from, to, , u] = segs[j];
+  const pos = from.clone().lerp(to, Math.random()).add(new THREE.Vector3(rnd(-0.07, 0.07), rnd(-0.07, 0.07), rnd(-0.07, 0.07)));
+  const thick = rnd(0.4, 0.56);
+  return {
+    pos,
+    quat: new THREE.Quaternion().setFromUnitVectors(X, to.clone().sub(from).normalize())
+      .multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(rnd(-3.14, 3.14), rnd(-0.6, 0.6), rnd(-0.45, 0.3)))),
+    scale: new THREE.Vector3(rnd(0.42, 0.8), thick, thick),
+    color: new THREE.Color(pick(GREENS)).multiplyScalar(0.78 + 0.3 * u).lerp(FRESH, clamp(u - 0.6) * Math.random() * 1.5),
+    jitter: rnd(0, 0.1), delay: 0, q: new THREE.Vector3()
+  };
+});
+
+// Wind: one world-space sway shared by every tree material, so decorations stay anchored
+const wind = { uTime: { value: 0 }, uAmp: { value: 0 }, uCut: { value: 99 } };
+const blow = () => {};  // no custom shader code: stock materials draw on every GPU
+// A sprig is 24 needles; each needle also maps to one triangle of a flat square
+const sprig = [], square = [];
+for (let i = 0; i < 24; i++) {
+  const j = i >> 1, x = -0.5 + i / 28, ang = i * 2.4, r = 0.62 - (x + 0.5) * 0.3;
+  sprig.push(x - 0.09, 0, 0, x + 0.11, 0, 0, x + 0.25, Math.sin(ang) * r, Math.cos(ang) * r);
+  const x0 = -0.5 + (j % 4) / 4, x1 = x0 + 0.25, y0 = -0.5 + (j / 4 | 0) / 3, y1 = y0 + 1 / 3;
+  if (i % 2) square.push(x1, y0, 0, x1, y1, 0, x0, y1, 0);
+  else square.push(x0, y0, 0, x1, y0, 0, x0, y1, 0);
+}
+const leaf = new THREE.BufferGeometry();
+leaf.setAttribute("position", new THREE.Float32BufferAttribute(sprig, 3));
+leaf.setAttribute("color", new THREE.Float32BufferAttribute(Array.from({ length: 216 }, (_, i) => (i / 3 | 0) % 3 === 2 ? 1.18 : 0.88), 3));
+const tile = new THREE.PlaneGeometry(1, 1), packed = new THREE.Matrix4(), size = new THREE.Vector3();
+// one mesh per color (no per-particle color attributes)
+function swarm(shape, colors) {
+  const groups = new Map(), root = new THREE.Group();
+  const at = colors.map(c => {
+    const g = groups.get(c.getHex()) || groups.set(c.getHex(), { c, n: 0 }).get(c.getHex());
+    return [g, g.n++];
+  });
+  groups.forEach(g => {
+    g.meshes = (shape ? [shape, tile] : [tile]).map(geo => {
+      const mesh = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial({ color: g.c, vertexColors: geo !== tile, side: THREE.DoubleSide }), g.n);
+      mesh.frustumCulled = false;
+      root.add(mesh);
+      return mesh;
+    });
+  });
+  scene.add(root);
+  return {
+    root,
+    // needles: the sprig shrinks while its flat square grows; chips are squares all along
+    set(i, P, Q, S, F, t) {
+      const [g, k] = at[i], [a, b] = g.meshes;
+      if (!b) return a.setMatrixAt(k, packed.compose(P, Q, S));
+      a.setMatrixAt(k, packed.compose(P, Q, size.copy(S).multiplyScalar(1 - smooth((t - 0.4) / 0.55))));
+      b.setMatrixAt(k, packed.compose(P, Q, size.copy(F).multiplyScalar(smooth((t - 0.2) / 0.65))));
+    },
+    done() { groups.forEach(g => g.meshes.forEach(mesh => mesh.instanceMatrix.needsUpdate = true)); }
+  };
+}
+const lum = c => 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+// ten needle shades, dark to light
+parts.slice().sort((a, b) => lum(a.color) - lum(b.color)).forEach((p, i, all) => p.color = all[(i * 10 / CAP | 0) * CAP / 10 + CAP / 20 | 0].color);
+const needles = swarm(leaf, parts.map(p => p.color));
+
+/* Cream card (quiet zone) and gold frame behind the QR modules */
+const plane = (color, z) => {
+  const p = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color, transparent: true }));
+  p.position.set(0, CY, z);
+  scene.add(p);
+  return p;
+};
+const card = plane(0xfffdf7, -0.06), frame = plane(0xc8973f, -0.12);
+
+/* Decorations */
+const deco = new THREE.Group();
+scene.add(deco);
+const std = (color, extra) => {
+  const mat = new THREE.MeshStandardMaterial(Object.assign({ color, roughness: 0.6 }, extra));
+  mat.onBeforeCompile = blow;
+  return mat;
+};
+const add = (geo, mat, x = 0, y = 0, z = 0, parent = deco) => {
+  const o = new THREE.Mesh(geo, mat);
+  o.position.set(x, y, z);
+  parent.add(o);
+  return o;
+};
+const gold = std(0xd2a24a, { metalness: 0.5, roughness: 0.35, emissive: 0x3a2606 });
+const bark = texture(64, 64, c => {
+  c.fillStyle = "#5a3a24"; c.fillRect(0, 0, 64, 64);
+  for (let i = 0; i < 90; i++) { c.fillStyle = i % 2 ? "#3b2515" : "#75502f"; c.fillRect(rnd(0, 64), rnd(0, 64), 2, 14); }
+});
+bark.wrapS = bark.wrapT = THREE.RepeatWrapping;
+bark.repeat.set(2, 6);
+add(new THREE.CylinderGeometry(0.05, 0.55, 10.2, 14), std(0xffffff, { map: bark, roughness: 1 }), 0, 5.4, 0);
+add(new THREE.SphereGeometry(5.4, 48, 12, 0, Math.PI * 2, 0, Math.PI / 2), std(0xdde6fa, { roughness: 1 })).scale.y = 0.16;
+
+const star = new THREE.Shape();
+for (let i = 0; i < 10; i++) {
+  const a = i * Math.PI / 5 + Math.PI / 2, r = i % 2 ? 0.32 : 0.75;
+  star[i ? "lineTo" : "moveTo"](Math.cos(a) * r, Math.sin(a) * r);
+}
+const topStar = add(new THREE.ExtrudeGeometry(star, { depth: 0.14, bevelSize: 0.05, bevelThickness: 0.05, bevelSegments: 1 }),
+  std(0xffd87a, { emissive: 0xc08418, metalness: 0.3, roughness: 0.3 }), 0, 10.95, -0.07);
+const halos = [[10.95, 4.2, 0.65, 0xffbf5a]].map(([y, size, opacity, color]) => {
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glow, color, opacity, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  s.position.y = y;
+  s.scale.set(size, size, 1);
+  deco.add(s);
+  return s;
+});
+
+const ball = new THREE.SphereGeometry(1, 20, 14), hook = new THREE.CylinderGeometry(0.3, 0.3, 0.35, 8);
+const BAUBLES = [0xb02a33, 0xd9a64a, 0xf1e3c2, 0x3f6f9a, 0x7a3a66].map(c => {
+  const mat = new THREE.MeshPhongMaterial({ color: c, specular: 0xffffff, shininess: 80, emissive: c, emissiveIntensity: 0.18 });
+  mat.onBeforeCompile = blow;
+  return mat;
+});
+const hung = [];
+for (let k = 0; k < 7; k++) {
+  const t = tiers[k], count = Math.round(t.R * 3);
+  for (let i = 0; i < count; i++) {
+    const a = ((i * t.n / count | 0) + k * 0.5) / t.n * Math.PI * 2, o = new THREE.Group(), s = rnd(0.17, 0.26);
+    o.position.copy(branchPoint(t, a, rnd(0.98, 1.09)));
+    o.phase = o.position.y * 0.9 + o.position.x * 0.5 + o.position.z * 0.7;
+    add(ball, pick(BAUBLES), 0, -0.14 - s, 0, o).scale.setScalar(s);
+    add(hook, gold, 0, -0.07, 0, o).scale.set(0.1, 0.45, 0.1);
+    deco.add(o);
+    hung.push(o);
+  }
+}
+
+const ribbon = std(0xf1e3c2);
+[[-3.3, 2.4, 1.1, 0xa8323a], [-1.6, 3.7, 0.75, 0x2f6b57], [2.1, 3.5, 1, 0x3c5c8f], [3.6, 1.7, 0.8, 0x8a3f6b], [0.4, 4.1, 0.6, 0xc8973f]]
+  .forEach(([x, z, s, color]) => {
+    const gift = add(new THREE.BoxGeometry(s, s * 0.8, s), std(color), x, 0.45 + s * 0.4, z);
+    gift.rotation.y = rnd(0, 1.5);
+    add(new THREE.BoxGeometry(s * 1.02, s * 0.82, s * 0.16), ribbon, 0, 0, 0, gift);
+    add(new THREE.BoxGeometry(s * 0.16, s * 0.82, s * 1.02), ribbon, 0, 0, 0, gift);
+  });
+
+/* Garland, string lights, snow and distant stars */
+const spiral = u => {
+  const y = 2.35 + u * 7.9, a = u * Math.PI * 11, r = 4.45 - 0.445 * (y - 2.25);
+  return new THREE.Vector3(Math.cos(a) * r, y - 0.12 * Math.abs(Math.sin(u * 90)), Math.sin(a) * r);
+};
+add(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(Array.from({ length: 240 }, (_, i) => spiral(i / 239))), 600, 0.04, 5), gold);
+const points = (xyz, options) => {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(xyz, 3));
+  const p = new THREE.Points(geo, new THREE.PointsMaterial(Object.assign({ map: glow, transparent: true, depthWrite: false }, options)));
+  p.frustumCulled = false;
+  return p;
+};
+const NL = 170, WARM = [0xffd27a, 0xff9a4f, 0xfff0c4, 0xff6f61, 0x9fdcb8].map(c => new THREE.Color(c));
+const lamps = points(Array.from({ length: NL }, (_, i) => spiral((i + 0.5) / NL).multiply(new THREE.Vector3(1.07, 0.99, 1.07)).toArray()).flat(),
+  { size: 0.9, vertexColors: true, blending: THREE.AdditiveBlending });
+const lampColor = new THREE.BufferAttribute(new Float32Array(NL * 3), 3);
+lamps.geometry.setAttribute("color", lampColor);
+lamps.material.onBeforeCompile = blow;
+const halo = new THREE.Points(lamps.geometry, new THREE.PointsMaterial({ map: glow, size: 1.9, opacity: 0.34, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+halo.material.onBeforeCompile = blow;
+halo.frustumCulled = false;
+deco.add(lamps, halo);
+const snow = (count, z0, z1) => {
+  const a = [];
+  for (let i = 0; i < count; i++) a.push(rnd(-18, 18), rnd(-1, 18), rnd(z0, z1));
+  const p = points(a, { size: 0.22, opacity: 0.85 });
+  scene.add(p);
+  return p;
+};
+const nearSnow = snow(450, -1, 10), farSnow = snow(800, -18, -1);
+const sky = [];
+for (let i = 0; i < 400; i++) {
+  const a = rnd(0, Math.PI * 2);
+  sky.push(Math.cos(a) * 90, rnd(-5, 70), Math.sin(a) * 90);
+}
+scene.add(points(sky, { size: 0.7, color: 0xffefc8, opacity: 0.7 }));
+
+/* Wooden boughs, snow on the tips, candy canes, toy train and fairy dust */
+const UP = new THREE.Vector3(0, 1, 0), dummy = new THREE.Object3D();
+const limbs = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.7, 1, 1, 5, 1, true), new THREE.MeshBasicMaterial({ color: 0x2a8c48 }), segs.length);
+segs.forEach(([from, to, r], i) => {
+  const d = to.clone().sub(from);
+  dummy.position.copy(from).addScaledVector(d, 0.5);
+  dummy.scale.set(r, d.length() * 1.06, r);
+  dummy.quaternion.setFromUnitVectors(UP, d.normalize());
+  dummy.updateMatrix();
+  limbs.setMatrixAt(i, dummy.matrix);
+});
+limbs.frustumCulled = false;
+deco.add(limbs);
+const clumps = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 0), std(0xf4f8ff, { roughness: 1, emissive: 0x2a3450 }), 90);
+for (let i = 0; i < 90; i++) {
+  const k = i % 8, t = tiers[k], a = ((Math.random() * t.n | 0) + k * 0.5) / t.n * Math.PI * 2;
+  dummy.position.copy(branchPoint(t, a, rnd(0.6, 1), rnd(-0.12, 0.12))).y += 0.09;
+  dummy.scale.set(rnd(0.09, 0.19), rnd(0.035, 0.07), rnd(0.09, 0.19));
+  dummy.rotation.set(0, rnd(0, 6.3), 0);
+  dummy.updateMatrix();
+  clumps.setMatrixAt(i, dummy.matrix);
+}
+clumps.frustumCulled = false;
+deco.add(clumps);
+
+const stripes = texture(64, 8, c => {
+  for (let i = 0; i < 8; i++) { c.fillStyle = i % 2 ? "#b3202c" : "#fff6ea"; c.fillRect(i * 8, 0, 8, 8); }
+});
+stripes.wrapS = THREE.RepeatWrapping;
+stripes.repeat.x = 2;
+const cane = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(
+  [[0, -0.36], [0, 0], [0, 0.24], [0.08, 0.35], [0.2, 0.32], [0.23, 0.19]].map(([x, y]) => new THREE.Vector3(x, y, 0))), 40, 0.045, 8);
+const candy = std(0xffffff, { map: stripes, roughness: 0.3, emissive: 0x332222 });
+for (let i = 0; i < 18; i++) {
+  const t = tiers[i % 6], a = (i * 5 % t.n + (i % 6) * 0.5) / t.n * Math.PI * 2, o = add(cane, candy);
+  o.position.copy(branchPoint(t, a, 1.07)).y -= 0.32;
+  o.rotation.set(0, Math.PI / 2 - a, rnd(-0.35, 0.35));
+}
+
+add(new THREE.CylinderGeometry(5.62, 5.75, 0.36, 72), std(0xcfdaf5, { roughness: 1 }), 0, 0.18, 0);
+[4.85, 5.35].forEach(r => { add(new THREE.TorusGeometry(r, 0.03, 5, 120), gold, 0, 0.38, 0).rotation.x = Math.PI / 2; });
+const train = [0xa8323a, 0x2f6b57, 0x3c5c8f, 0xc8973f].map((color, i) => {
+  const car = new THREE.Group(), body = std(color);
+  add(new THREE.BoxGeometry(0.85, i ? 0.36 : 0.2, 0.46), body, 0, i ? 0.3 : 0.22, 0, car);
+  if (i) add(new THREE.BoxGeometry(0.55, 0.18, 0.32), ribbon, 0, 0.56, 0, car);
+  else {
+    add(new THREE.CylinderGeometry(0.2, 0.2, 0.55, 12), body, 0.14, 0.45, 0, car).rotation.z = Math.PI / 2;
+    add(new THREE.BoxGeometry(0.3, 0.55, 0.46), body, -0.27, 0.56, 0, car);
+    add(new THREE.CylinderGeometry(0.11, 0.07, 0.3, 10), gold, 0.3, 0.75, 0, car);
+  }
+  [-0.27, 0.27].forEach(x => [-0.25, 0.25].forEach(z => {
+    add(new THREE.CylinderGeometry(0.12, 0.12, 0.06, 10), gold, x, 0.1, z, car).rotation.x = Math.PI / 2;
+  }));
+  deco.add(car);
+  return car;
+});
+const dust = points(new Array(360).fill(0), { size: 0.32, color: 0xffd98a, blending: THREE.AdditiveBlending });
+deco.add(dust);
+
+tiers.forEach(t => {
+  const h = Math.min(1.5, 10.55 - t.y);
+  add(new THREE.ConeGeometry(t.R * 0.68, h, 28), new THREE.MeshBasicMaterial({ color: 0x1f8040 }), 0, t.y - 0.05 + h / 2, 0).userData.core = true;
+});
+
+/* ---------- Everything else breaks into chips that join the QR ---------- */
+const bits = [], BARK = new THREE.Color(0x6b4528);
+const bit = (o, local, color, size) => bits.push({ o, local, size, color: new THREE.Color(color), jitter: rnd(0, 0.1),
+  quat: new THREE.Quaternion().setFromEuler(new THREE.Euler(rnd(-0.6, 0.6), rnd(-0.6, 0.6), rnd(-3, 3))) });
+deco.updateMatrixWorld(true);
+deco.traverse(o => {
+  if (!o.isMesh || o.userData.core) return;
+  const g = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry, at = g.attributes.position;
+  const tris = [], I = new THREE.Matrix4();
+  let area = 0;
+  for (let k = 0; k < (o.isInstancedMesh ? o.count : 1); k++) {
+    if (o.isInstancedMesh) o.getMatrixAt(k, I);
+    for (let f = 0; f < at.count; f += 3) {
+      const v = [0, 1, 2].map(j => new THREE.Vector3().fromBufferAttribute(at, f + j).applyMatrix4(I));
+      area += new THREE.Triangle(...v.map(p => p.clone().applyMatrix4(o.matrixWorld))).getArea();
+      tris.push([...v, area]);
+    }
+  }
+  const n = clamp(area * 14, 6, 400) | 0, size = clamp(Math.sqrt(area / n) * 1.3, 0.1, 0.3);
+  for (let i = 0, j = 0; i < n; i++) {
+    while (tris[j][3] < (i + 0.5) / n * area) j++;
+    const [a, b, c] = tris[j], u = Math.sqrt(Math.random()), v = Math.random();
+    bit(o, a.clone().multiplyScalar(1 - u).addScaledVector(b, u * (1 - v)).addScaledVector(c, u * v),
+      o.material.map === bark ? BARK : o.material.map ? (i % 2 ? 0xb3202c : 0xfff6ea) : o.material.color, size);
+  }
+});
+for (let i = 0; i < NL; i++) bit(lamps, new THREE.Vector3().fromBufferAttribute(lamps.geometry.attributes.position, i), WARM[i % 5], 0.2);
+parts.forEach(p => p.lum = lum(p.color));
+bits.forEach(b => {
+  b.y = b.local.clone().applyMatrix4(b.o.matrixWorld).y;
+  b.delay = 0.25 * (1 - b.y / 11.5) + b.jitter;
+  b.lum = lum(b.color);
+  b.green = b.color.g > b.color.r && b.color.g > b.color.b;
+  b.snow = b.lum > 0.8 && b.color.b > b.color.r;
+  b.q = new THREE.Vector3();
+});
+bits.sort((a, b) => b.y - a.y);
+const chips = swarm(null, bits.map(b => b.color));
+
+const solidMats = new Set();
+deco.traverse(o => o.isMesh && solidMats.add(o.material));
+
+/* ---------- Morph ---------- */
+let m = 0, target = 0, dirty = true, used = BASE;
+let theta = 0.35, phi = 1.4, zoom = 1;
+const qScale = new THREE.Vector3(), flat = new THREE.Quaternion();
+const P = new THREE.Vector3(), Q = new THREE.Quaternion(), S = new THREE.Vector3(), C = new THREE.Color(), M = new THREE.Matrix4();
+
+function build() {
+  const text = DEFAULT_TEXT, level = 1;
+  let qr;
+  try { qr = makeQR(text, level); }
+  catch (err) { console.error(err); return false; }
+  const { g, n, v } = qr, cell = SIDE / (n + 10), safe = [], data = [];
+  // finder, format, timing and alignment modules get only the darkest greens
+  const key = (x, y) => (x < 9 && (y < 9 || y > n - 9)) || (y < 9 && x > n - 9) || x === 6 || y === 6 || (Math.abs(x - n + 7) < 3 && Math.abs(y - n + 7) < 3);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (g[y][x]) (key(x, y) ? safe : data).push([x, y]);
+  const place = (q, [x, y], z, dx = 0, dy = 0) => q.set((x - (n - 1) / 2 + dx) * cell, CY - (y - (n - 1) / 2 + dy) * cell, z);
+  used = BASE;
+  parts.forEach(p => p.delay = 0.25 * (1 - p.pos.y / 11.5) + p.jitter);
+  const byDark = parts.slice().sort((a, b) => a.lum - b.lum), k = safe.length * 3;
+  byDark.slice(0, k).forEach((p, i) => place(p.q, safe[i / 3 | 0], i % 3 ? -0.02 : 0));
+  const rest = byDark.slice(k).sort((a, b) => b.pos.y - a.pos.y), groups = data.map(() => []);
+  rest.forEach((p, i) => groups[i * data.length / rest.length | 0].push(p));
+  groups.forEach((list, j) => {
+    // one readable sprig on top of each module, the others slide underneath
+    const top = pick(list.filter(p => p.lum < 0.48)) || list.sort((a, b) => a.lum - b.lum)[0];
+    list.forEach(p => place(p.q, data[j], p === top ? 0 : -0.02));
+  });
+  // decorations: darker colors become whole tiles, light ones small corner accents, the rest hide underneath
+  const shuffle = a => a.map(e => [Math.random(), e]).sort((a, b) => a[0] - b[0]).map(e => e[1]);
+  const spots = shuffle(data), share = data.length * 0.3 | 0;
+  bits.forEach((b, i) => { place(b.q, data[i * data.length / bits.length | 0], -0.02); b.s = cell * 1.02; });
+  shuffle(bits.filter(b => b.lum < 0.48 && !b.green)).slice(0, share).forEach(b => place(b.q, spots.pop(), 0.01));
+  shuffle(bits.filter(b => b.lum >= 0.48 && !b.snow)).slice(0, share).forEach(b => {
+    place(b.q, spots.pop(), 0.02, pick([-0.32, 0.32]), pick([-0.32, 0.32]));
+    b.s = cell * 0.32;
+  });
+  qScale.set(cell * 1.02, cell * 1.02, 0.02);
+  dirty = true;
+  return true;
+}
+
+const spin = new THREE.Quaternion(), ZAXIS = new THREE.Vector3(0, 0, 1);
+let intro = calm ? 1 : 0;
+function applyMorph() {
+  for (let i = 0; i < used; i++) {
+    const p = parts[i], t = smooth((m - p.delay) / 0.65), arc = Math.sin(Math.PI * t);
+    // born: the tree spirals up on load; turn: a golden vortex during the morph
+    const born = ease(intro * 2 - p.pos.y / 11), turn = arc * 2.6 + (1 - born) * 4;
+    P.lerpVectors(p.pos, p.q, t);
+    const reach = born * (1 + arc * 0.5), x = P.x * reach, z = P.z * reach, cs = Math.cos(turn), sn = Math.sin(turn);
+    P.x = x * cs - z * sn;
+    P.z = x * sn + z * cs;
+    P.y += arc * (p.jitter - 0.05) * 14;
+    
+    Q.copy(p.quat).slerp(flat, t).multiply(spin.setFromAxisAngle(ZAXIS, arc * p.jitter * 63));
+    const f = born * (1 - 0.6 * arc), F = qScale.clone().multiplyScalar(f);
+    S.copy(p.scale).multiplyScalar(f);
+    needles.set(i, P, Q, S, F, t);
+    
+  }
+  needles.done();
+
+  const a = ease((m - 0.5) / 0.42);
+  [[card, SIDE], [frame, SIDE + 0.4]].forEach(([o, size]) => {
+    o.visible = a > 0;
+    o.material.opacity = a;
+    o.scale.setScalar(size * (0.7 + 0.3 * a));
+  });
+  // the solid objects dissolve top-down while their chips lift off and fly to the QR
+  const d = ease(m / 0.3);
+  const solid = 1 - smooth((m - 0.06) / 0.34);
+  solidMats.forEach(mat => { mat.opacity = solid; mat.transparent = solid < 1; });
+  deco.visible = solid > 0.001;
+  deco.scale.setScalar(Math.max(ease(intro * 1.6 - 0.6), 0.001));
+  
+  chips.root.visible = m > 0;
+  bits.forEach((b, i) => {
+    const t = smooth((m - b.delay) / 0.65), arc = Math.sin(Math.PI * t), cs = Math.cos(arc * 2.6), sn = Math.sin(arc * 2.6);
+    P.copy(b.local).applyMatrix4(b.o.matrixWorld).lerp(b.q, t);
+    const x = P.x * (1 + arc * 0.5), z = P.z * (1 + arc * 0.5);
+    P.set(x * cs - z * sn, P.y + arc * (b.jitter - 0.05) * 14, x * sn + z * cs);
+    
+    S.setScalar(b.size + (b.s - b.size) * t).multiplyScalar(smooth((m - 0.02) / 0.22) * (1 - 0.5 * arc));
+    chips.set(i, P, Q.copy(b.quat).slerp(flat, t), S);
+    
+  });
+  chips.done();
+  lamps.material.opacity = dust.material.opacity = 1 - d;
+  halo.material.opacity = 0.34 * (1 - d);
+  nearSnow.material.opacity = 0.85 * (1 - ease(m / 0.6));
+  nearSnow.visible = nearSnow.material.opacity > 0.01;
+}
+
+/* ---------- Camera, rendering, export ---------- */
+function draw() {
+  // room under the tree for the hint; the QR ends up dead centre
+  const cw = stage.clientWidth, ch = stage.clientHeight;
+  camera.setViewOffset(cw, ch - Math.min(150, ch * 0.2) * (1 - ease(m)), 0, 0, cw, ch);
+  const s = ease(m), fit = (h, w) => Math.max(h, w / camera.aspect) / (2 * Math.tan(Math.PI / 9));
+  const az = Math.atan2(Math.sin(theta), Math.cos(theta)) * (1 - s) + Math.sin(Math.PI * s) * 0.5, polar = phi + (Math.PI / 2 - phi) * s;
+  const dist = fit(13.5, 12) * zoom * (1 - s) + fit(11, 10.5) * Math.max(zoom, 1) * s;
+  const y = 5.7 + (CY - 5.7) * s;
+  camera.position.set(dist * Math.sin(polar) * Math.sin(az), y + dist * Math.cos(polar), dist * Math.sin(polar) * Math.cos(az));
+  camera.lookAt(0, y, 0);
+  renderer.render(scene, camera);
+}
+
+function resize() {
+  const w = stage.clientWidth, h = stage.clientHeight;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(w, h, false);
+  draw();
+}
+
+/* ---------- Controls ---------- */
+const fingers = new Map();
+let moved = 0, multi = false;
+const span = () => {
+  const [a, b] = [...fingers.values()];
+  return Math.hypot(a[0] - b[0], a[1] - b[1]);
+};
+stage.onpointerdown = e => {
+  if (!fingers.size) { moved = 0; multi = false; }
+  fingers.set(e.pointerId, [e.clientX, e.clientY]);
+  if (fingers.size > 1) multi = true;
+  stage.setPointerCapture(e.pointerId);
+};
+stage.onpointermove = e => {
+  const p = fingers.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p[0], dy = e.clientY - p[1];
+  const before = fingers.size > 1 ? span() : 0;
+  p[0] = e.clientX;
+  p[1] = e.clientY;
+  moved += Math.abs(dx) + Math.abs(dy);
+  if (before) zoom = clamp(zoom * before / (span() || before), 0.6, 1.7);
+  else if (m < 0.9) {
+    theta -= dx * 0.007;
+    phi = clamp(phi - dy * 0.004, 0.8, 1.62);
+  }
+};
+stage.onpointerup = stage.onpointercancel = e => {
+  fingers.delete(e.pointerId);
+  // a tap or click (not a drag or pinch) switches tree <-> QR
+  if (e.type === "pointerup" && e.button === 0 && moved < 12 && !multi) target = target > 0.5 ? 0 : 1;
+};
+stage.onwheel = e => {
+  e.preventDefault();
+  zoom = clamp(zoom * Math.exp(e.deltaY * 0.001), 0.6, 1.7);
+};
+
+const hint = $("hint");
+
+/* ---------- Loop ---------- */
+let last = performance.now();
+function loop(now) {
+  const dt = clamp((now - last) / 1000, 0, 0.05), time = now / 1000;
+  last = now;
+  if (m !== target) {
+    m += Math.sign(target - m) * Math.min(Math.abs(target - m), dt / 5);
+    dirty = true;
+  }
+  if (m === 0 && !fingers.size && !calm) theta += dt * 0.15;
+  [nearSnow, farSnow].forEach(flakes => {
+    const attr = flakes.geometry.attributes.position, a = attr.array;
+    for (let i = 0; i < a.length; i += 3) {
+      a[i] += Math.sin(time + i) * dt * 0.3;
+      a[i + 1] -= dt * (0.6 + (i % 7) * 0.12);
+      if (a[i + 1] < -1) a[i + 1] = 18;
+    }
+    attr.needsUpdate = true;
+  });
+  for (let i = 0; i < NL; i++) {
+    const c = WARM[i % 5], f = 0.5 + 0.5 * Math.sin(time * (1.1 + (i * 7 % 11) * 0.17) + i * 2.4), b = 0.45 + 0.65 * f * f;
+    lampColor.setXYZ(i, c.r * b, c.g * b, c.b * b);
+  }
+  lampColor.needsUpdate = true;
+  topStar.rotation.y = time * 0.9;
+  topStar.scale.setScalar(1 + 0.07 * Math.sin(time * 3));
+  halos[0].material.opacity = (0.55 + 0.2 * Math.sin(time * 3)) * (1 - ease(m / 0.15));
+  train.forEach((car, i) => {
+    const a = time * 0.5 - i * 0.205;
+    car.position.set(Math.cos(a) * 5.1, 0.39, Math.sin(a) * 5.1);
+    car.rotation.y = -a - Math.PI / 2;
+  });
+  const dp = dust.geometry.attributes.position;
+  for (let i = 0; i < dp.count; i++) {
+    const h = (i / dp.count + time * 0.06) % 1, a = i * 2.4 + time * 0.9, r = 5 * (1 - h) + 0.5;
+    dp.setXYZ(i, Math.cos(a) * r, 1 + h * 10.5, Math.sin(a) * r);
+  }
+  dp.needsUpdate = true;
+  if (intro < 1) { intro = Math.min(1, intro + dt / 3); dirty = true; }
+  wind.uTime.value = time;
+  wind.uAmp.value = (calm ? 0.1 : 1) * (1 - ease(m * 2.5));
+  deco.rotation.z = needles.root.rotation.z = Math.sin(time * 1.2) * 0.012 * wind.uAmp.value;
+  hung.forEach(o => {
+    const h = time * 1.4 + o.phase;
+    o.rotation.z = Math.sin(h - 0.6) * 0.14 * wind.uAmp.value;
+    o.rotation.x = Math.cos(h * 0.7) * 0.1 * wind.uAmp.value;
+  });
+  if (dirty) { applyMorph(); dirty = false; }
+  hint.classList.toggle("hide", m > 0 || target > 0 || intro < 1);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+build();
+applyMorph();
+resize();
+new ResizeObserver(resize).observe(stage);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
